@@ -8,11 +8,13 @@ import re
 from contextlib import suppress
 from copy import deepcopy
 from math import isclose
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+from zipfile import BadZipFile
 
 import frappe
 from bs4 import BeautifulSoup, PageElement
-from frappe.utils import cstr, strip_html_tags, update_progress_bar
+from frappe.utils import cstr, get_bench_path, strip_html_tags, update_progress_bar
 from frappe.utils.caching import redis_cache
 from frappe.utils.synchronization import filelock
 from redis.commands.search.field import TagField, TextField
@@ -29,6 +31,16 @@ if TYPE_CHECKING:
     from helpdesk.helpdesk.doctype.hd_settings.hd_settings import HDSettings
 
 NUM_RESULTS = 5
+
+# (path for nltk.data.find, package id for nltk.download)
+NLTK_RESOURCES = (
+    ("taggers/averaged_perceptron_tagger_eng.zip", "averaged_perceptron_tagger_eng"),
+    ("tokenizers/punkt_tab.zip", "punkt_tab"),
+    ("corpora/brown.zip", "brown"),
+)
+# set for the whole bench after a failed download, so it is tried once per interval
+CORPUS_BACKOFF_KEY = "helpdesk_corpus_download_backoff"
+CORPUS_BACKOFF_INTERVAL = 60 * 60  # seconds
 
 STOPWORDS = [
     "a",
@@ -413,15 +425,70 @@ def build_index_if_not_exists():
         build_index()
 
 
-@filelock("helpdesk_corpus_download", timeout=1, is_global=True)
 def download_corpus():
-    from nltk import data, download
+    """Download the NLTK data that is missing on this bench. Runs for every site
+    on every scheduler tick and in after_migrate, so it never waits for another
+    process and does not raise when a download fails."""
+    if not _is_corpus_download_due():
+        return
 
+    from filelock import FileLock, Timeout
+
+    # not frappe's `filelock` helper: it writes an Error Log row when the lock is
+    # busy, which is normal here. Same path as its global lock, so both exclude
+    # each other while old and new code run side by side.
+    lock_path = Path(get_bench_path(), "config", "helpdesk_corpus_download.lock")
     try:
-        data.find("taggers/averaged_perceptron_tagger_eng.zip")
-        data.find("tokenizers/punkt_tab.zip")
-        data.find("corpora/brown.zip")
-    except LookupError:
-        download("averaged_perceptron_tagger_eng")
-        download("punkt_tab")
-        download("brown")
+        with FileLock(lock_path, timeout=0):
+            # another process may have finished, or failed, since the first check
+            if _is_corpus_download_due():
+                _download_missing_corpora()
+    except Timeout:
+        return  # another process is downloading, the next tick checks again
+
+
+def _is_corpus_download_due() -> bool:
+    # shared: the key has no site prefix
+    return bool(_get_missing_corpora()) and not frappe.cache.exists(
+        CORPUS_BACKOFF_KEY, shared=True
+    )
+
+
+def _download_missing_corpora() -> None:
+    from nltk import download
+
+    failures = []
+    for package in _get_missing_corpora():
+        try:
+            if not download(package):
+                failures.append(f"{package}: NLTK printed the reason to stderr")
+        except Exception as e:
+            failures.append(f"{package}: {e!r}")
+            # may be the RQ job timeout, which fires once: a further download
+            # would run without a time limit
+            break
+
+    if failures:
+        frappe.cache.set_value(
+            CORPUS_BACKOFF_KEY,
+            1,
+            expires_in_sec=CORPUS_BACKOFF_INTERVAL,
+            shared=True,
+        )
+        frappe.log_error(
+            title="Helpdesk: NLTK data download failed",
+            message="\n".join(failures),
+        )
+
+
+def _get_missing_corpora() -> list[str]:
+    from nltk import data
+
+    missing = []
+    for path, package in NLTK_RESOURCES:
+        try:
+            data.find(path)
+        except (LookupError, BadZipFile):
+            # BadZipFile: older NLTK writes the zip in place, so it may be half written
+            missing.append(package)
+    return missing
